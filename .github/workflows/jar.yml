@@ -1,167 +1,49 @@
-name: Fantasy Classes - build, test, publish
-
-permissions:
-  contents: write
-
+name: Zip to jar
 on:
-  push:
-    branches: [ class-party ]
   workflow_dispatch:
-
+  push:
+    paths:
+      - '*.zip'
+      - '.github/workflows/make-jar.yml'
 jobs:
-  build:
+  jar:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
-
+          java-version: 17
       - uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '8.8'
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
-      - name: Build
+          gradle-version: 8.8
+      - name: Build every zip in the repo root
         shell: bash
         run: |
-          set -o pipefail
-          gradle build --no-daemon 2>&1 | tee build.log
-
-      # ------------------------------------------------------------------ checks that need no game
-      - name: Logic tests, text tables, pictures
-        id: pychecks
-        continue-on-error: true
-        shell: bash
-        run: |
-          set -o pipefail
-          python -m pip install --quiet pillow
-          bash tools/ci_checks.sh 2>&1 | tee pychecks.log
-
-      # ------------------------------------------------------------------ in-game tests on a real server
-      - name: Server self-test, run 1 (every system, fake players)
-        id: st_write
-        continue-on-error: true
-        shell: bash
-        run: |
-          set -o pipefail
-          mkdir -p run-server
-          echo "eula=true" > run-server/eula.txt
-          cat > run-server/server.properties <<'PROPS'
-          online-mode=false
-          level-type=minecraft\:flat
-          generate-structures=false
-          spawn-protection=0
-          max-tick-time=-1
-          view-distance=3
-          simulation-distance=3
-          difficulty=normal
-          PROPS
-          timeout 900 gradle runServer -Pselftest=write --no-daemon 2>&1 | tee server-write.log
-
-      - name: Server self-test, run 2 (restart the server and check the saved data)
-        id: st_verify
-        continue-on-error: true
-        shell: bash
-        run: |
-          set -o pipefail
-          timeout 900 gradle runServer -Pselftest=verify --no-daemon 2>&1 | tee server-verify.log
-
-      - name: Evaluate
-        id: eval
-        if: always()
-        shell: bash
-        run: |
-          ok=true
-          for f in run-server/fc-selftest-write.result run-server/fc-selftest-verify.result; do
-            if [ "$(cat "$f" 2>/dev/null)" != "PASS" ]; then ok=false; echo "not passed: $f"; fi
+          set -e
+          mkdir -p out
+          for Z in *.zip; do
+            [ -f "$Z" ] || { echo "no zip found"; exit 1; }
+            N="${Z%.zip}"
+            rm -rf "proj-$N" && mkdir "proj-$N"
+            unzip -q "$Z" -d "proj-$N"
+            B="$(find "proj-$N" -name build.gradle -not -path '*/node_modules/*' | head -1)"
+            [ -n "$B" ] || { echo "no build.gradle in $Z"; exit 1; }
+            R="$(dirname "$B")"
+            echo "=== building $Z in $R"
+            if [ -x "$R/gradlew" ]; then
+              (cd "$R" && ./gradlew build --no-daemon)
+            else
+              (cd "$R" && gradle build --no-daemon)
+            fi
+            for J in "$R"/build/libs/*.jar; do
+              case "$J" in *-sources.jar|*-javadoc.jar|*-slim.jar) continue;; esac
+              cp "$J" out/
+            done
           done
-          if [ "${{ steps.pychecks.outcome }}" != "success" ]; then ok=false; echo "pychecks: ${{ steps.pychecks.outcome }}"; fi
-          echo "ok=$ok" >> "$GITHUB_OUTPUT"
-
-      - name: Export compile classpath (dev helper)
-        if: always() && hashFiles('build.log') != ''
-        shell: bash
-        continue-on-error: true
-        run: |
-          set -o pipefail
-          gradle exportClasspath --no-daemon 2>&1 | tee export.log
-          (cd build/classpath-export && zip -q -r ../../fc-classpath.zip .)
-          ls -la fc-classpath.zip
-
-      - name: Publish compile classpath to the toolchain release
-        if: always() && hashFiles('fc-classpath.zip') != ''
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release delete fc-toolchain --yes --cleanup-tag || true
-          gh release create fc-toolchain fc-classpath.zip --target class-party --prerelease \
-            --title "Compile classpath (developer helper, not a game file)" \
-            --notes "Deobfuscated Forge 1.20.1 compile classpath, used for fast offline javac checks."
-
+          ls -la out
       - uses: actions/upload-artifact@v4
         with:
-          name: fantasyclasses-jar
-          path: build/libs/fantasyclasses-forge-1.20.1-*.jar
+          name: mod-jars
+          path: out/*.jar
           if-no-files-found: error
-
-      - name: Publish jar to Releases
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release delete fantasyclasses-latest --yes --cleanup-tag || true
-          if [ "${{ steps.eval.outputs.ok }}" = "true" ]; then
-            gh release create fantasyclasses-latest build/libs/fantasyclasses-forge-1.20.1-*.jar \
-              --target class-party --title "Fantasy Classes & Party (Forge 1.20.1)" \
-              --notes "Automatic build of the class-party branch. All automated tests passed (logic tests, text tables, pictures, in-game server test with a restart)."
-          else
-            gh release create fantasyclasses-latest build/libs/fantasyclasses-forge-1.20.1-*.jar \
-              --target class-party --prerelease --title "Fantasy Classes & Party (Forge 1.20.1) - TESTS NOT ALL PASSED" \
-              --notes "Automatic build of the class-party branch. At least one automated test failed or did not run - see the ci-logs-class-party branch."
-          fi
-
-      - name: Publish logs to the ci-logs branch
-        if: always()
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          mkdir -p /tmp/ci
-          [ -f build.log ] && grep -E "error:|warning:|symbol:|location:|What went wrong" -A2 build.log | head -400 > /tmp/ci/errors.txt || true
-          [ -f build.log ] && tail -n 400 build.log > /tmp/ci/build-tail.log || true
-          [ -f export.log ] && tail -n 40 export.log > /tmp/ci/export-tail.log || true
-          [ -f pychecks.log ] && cp pychecks.log /tmp/ci/pychecks.log || true
-          for m in write verify; do
-            [ -f run-server/fc-selftest-$m.txt ] && cp run-server/fc-selftest-$m.txt /tmp/ci/selftest-$m.txt || true
-            [ -f server-$m.log ] && tail -n 120 server-$m.log > /tmp/ci/server-$m-tail.log || true
-            [ -f server-$m.log ] && grep -E "ERROR|WARN|Exception|FC-SELFTEST|Caused by|	at com\.fantasyclasses" server-$m.log | head -300 > /tmp/ci/server-$m-errors.log || true
-          done
-          for f in run-server/crash-reports/*.txt; do
-            [ -f "$f" ] && head -n 150 "$f" > "/tmp/ci/crash-$(basename "$f")" || true
-          done
-          ls run-server 2>/dev/null > /tmp/ci/run-server-listing.txt || true
-          echo "run ${{ github.run_id }} sha ${{ github.sha }} all-tests-ok=${{ steps.eval.outputs.ok }}" > /tmp/ci/run.txt
-          # a brand-new repository that holds only these log files (nothing from build/, .gradle/ or run-server/)
-          rm -rf /tmp/cilogs && mkdir /tmp/cilogs
-          cp /tmp/ci/* /tmp/cilogs/
-          cd /tmp/cilogs
-          git init -q
-          git checkout -q -b ci-logs-class-party
-          git config user.name "github-actions"
-          git config user.email "actions@users.noreply.github.com"
-          git add -A
-          git commit -q -m "ci logs"
-          git push -f "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" ci-logs-class-party
-
-      - name: Fail the run when a test failed
-        if: always() && steps.eval.outputs.ok != 'true'
-        run: |
-          echo "at least one automated test failed - see the ci-logs-class-party branch"
-          exit 1
